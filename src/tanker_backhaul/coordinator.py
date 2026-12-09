@@ -15,6 +15,7 @@ from tanker_backhaul.corridor_parity_bench.service import CorridorParityBenchSer
 from tanker_backhaul.hazmat_bid_intake.contracts import WindowWatermark
 from tanker_backhaul.hazmat_bid_intake.service import HazmatBidIntakeService
 from tanker_backhaul.match_grad_accum.service import MatchGradAccumulator
+from tanker_backhaul.segment_settlement.service import SegmentSettlementService
 from tanker_backhaul.tanker_ledger_wal.contracts import CompatibilityPolicy
 from tanker_backhaul.tanker_ledger_wal.service import TankerLedgerStore
 from tanker_backhaul.wash_mask_norm.service import WashMaskNormalizer
@@ -32,6 +33,9 @@ class TankerBackhaulCoordinator:
         self._reducer = CorridorExactReducer()
         self._gate = CompatSafetyGate(self._ledger)
         self._bench = CorridorParityBenchService()
+        self._settlement = SegmentSettlementService(
+            self._ledger, intake=self._intake, normalizer=self._normalizer, reducer=self._reducer, gate=self._gate
+        )
 
         active_policy = self._ledger.get_active_policy()
         ckpt = self._ledger.get_latest_active_checkpoint(max_policy_version=active_policy.policy_version)
@@ -118,11 +122,34 @@ class TankerBackhaulCoordinator:
                 "rolled_back_versions": list(receipt.rolled_back_versions),
                 "frozen_batches": list(receipt.frozen_batches),
                 "frozen_checkpoints": list(receipt.frozen_checkpoints),
+                "voided_sessions": list(receipt.voided_sessions),
+                "withdrawn_scores": receipt.withdrawn_scores,
                 "restored_checkpoint": {
                     "checkpoint_id": ckpt.checkpoint_id, "policy_version": ckpt.policy_version,
                     "revision": ckpt.revision, "weights": list(ckpt.weights), "bias": ckpt.bias, "step_count": ckpt.step_count,
                 },
             }
+
+    def submit_segment(self, payload: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            return self._settlement.submit_segment(payload).to_dict()
+
+    def settle_session(self, session_id: str, now_ms: int | None = None) -> dict[str, Any]:
+        with self._lock:
+            decision = self._settlement.settle(session_id, now_ms=now_ms)
+            if decision.committed:
+                policy = self._ledger.get_active_policy()
+                ckpt = self._ledger.get_latest_active_checkpoint(max_policy_version=policy.policy_version)
+                self._accum.reset_for_policy(policy, ckpt.weights, ckpt.bias, ckpt.step_count)
+            return decision.to_dict()
+
+    def get_settlement(self, session_id: str) -> dict[str, Any]:
+        with self._lock:
+            return self._settlement.get_settlement(session_id)
+
+    def list_settlements(self, limit: int = 100) -> dict[str, Any]:
+        with self._lock:
+            return self._settlement.list_settlements(limit=limit)
 
     def retract_batch(self, batch_id: str, reason: str = "late_retraction") -> dict[str, Any]:
         with self._lock:

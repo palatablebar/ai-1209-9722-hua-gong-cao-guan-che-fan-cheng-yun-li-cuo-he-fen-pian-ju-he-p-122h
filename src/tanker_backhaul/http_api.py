@@ -10,6 +10,10 @@ from urllib.parse import parse_qs, urlparse
 
 from tanker_backhaul.coordinator import TankerBackhaulCoordinator
 from tanker_backhaul.match_grad_accum.contracts import VersionMismatchError
+from tanker_backhaul.segment_settlement.contracts import (
+    SettlementSessionNotFoundError,
+    SettlementSessionStateError,
+)
 from tanker_backhaul.tanker_ledger_wal.contracts import (
     IdempotencyConflictError,
     StalePolicyError,
@@ -22,6 +26,9 @@ ROUTES_CATALOG: tuple[dict[str, str], ...] = (
     {"method": "GET", "path": "/routes", "summary": "Registered HTTP endpoint catalog"},
     {"method": "GET", "path": "/api/v1/tanker/state", "summary": "Active policy, weights, and frozen count"},
     {"method": "POST", "path": "/api/v1/tanker/batches", "summary": "Ingest, align, and commit a tanker bid batch"},
+    {"method": "POST", "path": "/api/v1/tanker/segments", "summary": "Submit one out-of-order bid segment into a settlement session (idempotent)"},
+    {"method": "POST", "path": "/api/v1/tanker/settlements/settle", "summary": "Request system-decided HOLD/PARTIAL/FINAL settlement for a session"},
+    {"method": "GET", "path": "/api/v1/tanker/settlements", "summary": "List settlement sessions or fetch one via ?session_id="},
     {"method": "POST", "path": "/api/v1/tanker/policies/rollback", "summary": "Rollback policy version and freeze stale batches"},
     {"method": "GET", "path": "/api/v1/tanker/audit", "summary": "Batch commit history and WAL audit trail"},
 )
@@ -77,6 +84,49 @@ class TankerHTTPApp:
                 return HTTPStatus.CONFLICT, {"error": "ledger_conflict", "message": str(exc)}
             except (ValueError, KeyError, TypeError) as exc:
                 return HTTPStatus.BAD_REQUEST, {"error": "bad_request", "message": str(exc)}
+
+        if upper_method == "POST" and path == "/api/v1/tanker/segments":
+            try:
+                payload = self._parse_json_object(body)
+                result = self._coordinator.submit_segment(payload)
+                return HTTPStatus.OK, result
+            except SettlementSessionStateError as exc:
+                return HTTPStatus.CONFLICT, {"error": "session_state_conflict", "message": str(exc)}
+            except (StalePolicyError, IdempotencyConflictError, VersionConflictError) as exc:
+                return HTTPStatus.CONFLICT, {"error": "ledger_conflict", "message": str(exc)}
+            except (ValueError, KeyError, TypeError) as exc:
+                return HTTPStatus.BAD_REQUEST, {"error": "bad_request", "message": str(exc)}
+
+        if upper_method == "POST" and path == "/api/v1/tanker/settlements/settle":
+            try:
+                payload = self._parse_json_object(body)
+                if "session_id" not in payload:
+                    return HTTPStatus.BAD_REQUEST, {"error": "missing_session_id"}
+                now_ms = int(payload["now_ms"]) if "now_ms" in payload else None
+                result = self._coordinator.settle_session(str(payload["session_id"]), now_ms=now_ms)
+                return HTTPStatus.OK, result
+            except SettlementSessionNotFoundError as exc:
+                return HTTPStatus.NOT_FOUND, {"error": "session_not_found", "message": str(exc)}
+            except SettlementSessionStateError as exc:
+                return HTTPStatus.CONFLICT, {"error": "session_state_conflict", "message": str(exc)}
+            except (StalePolicyError, IdempotencyConflictError, VersionConflictError) as exc:
+                return HTTPStatus.CONFLICT, {"error": "ledger_conflict", "message": str(exc)}
+            except (ValueError, KeyError, TypeError) as exc:
+                return HTTPStatus.BAD_REQUEST, {"error": "bad_request", "message": str(exc)}
+
+        if upper_method == "GET" and path == "/api/v1/tanker/settlements":
+            if "session_id" in query and query["session_id"]:
+                try:
+                    return HTTPStatus.OK, self._coordinator.get_settlement(query["session_id"][0])
+                except SettlementSessionNotFoundError as exc:
+                    return HTTPStatus.NOT_FOUND, {"error": "session_not_found", "message": str(exc)}
+            limit = 100
+            if "limit" in query and query["limit"]:
+                try:
+                    limit = max(1, min(500, int(query["limit"][0])))
+                except ValueError:
+                    return HTTPStatus.BAD_REQUEST, {"error": "invalid_limit"}
+            return HTTPStatus.OK, self._coordinator.list_settlements(limit=limit)
 
         if upper_method == "POST" and path == "/api/v1/tanker/policies/rollback":
             try:

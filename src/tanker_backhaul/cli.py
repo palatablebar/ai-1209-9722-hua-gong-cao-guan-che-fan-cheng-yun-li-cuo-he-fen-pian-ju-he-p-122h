@@ -38,6 +38,14 @@ def build_parser() -> argparse.ArgumentParser:
     bench_p.add_argument("--items", type=int, default=1500, help="Total tanker bid slots to process")
     bench_p.add_argument("--batch-size", type=int, default=50, help="Slots per micro-batch step")
 
+    settle_bench_p = sub.add_parser(
+        "settle-bench",
+        help="Benchmark segmented continuation settlement against the linear baseline",
+    )
+    settle_bench_p.add_argument("--items", type=int, default=1500, help="Total waybill slots to settle")
+    settle_bench_p.add_argument("--segment-size", type=int, default=50, help="Waybills per bid segment")
+    settle_bench_p.add_argument("--max-ratio", type=float, default=5.0, help="Max allowed time/memory ratio vs baseline")
+
     sub.add_parser(
         "fault-replay",
         aliases=["fuzz"],
@@ -69,6 +77,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         report = bench.run_linear_bench(items=args.items, batch_size=args.batch_size)
         print(json.dumps(asdict(report), ensure_ascii=False, indent=2))
         return 0
+
+    if args.command == "settle-bench":
+        bench = CorridorParityBenchService()
+        report = bench.run_segment_settlement_bench(
+            items=args.items, segment_size=args.segment_size, max_allowed_ratio=args.max_ratio
+        )
+        print(json.dumps(asdict(report), ensure_ascii=False, indent=2))
+        return 0 if report.within_limits else 1
 
     if args.command in {"fault-replay", "fuzz"}:
         bench = CorridorParityBenchService()

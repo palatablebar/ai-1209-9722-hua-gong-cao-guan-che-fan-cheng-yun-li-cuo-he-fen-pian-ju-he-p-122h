@@ -108,6 +108,59 @@ class PolicyRollbackReceipt:
     frozen_batches: tuple[str, ...]
     frozen_checkpoints: tuple[str, ...]
     restored_checkpoint: PolicyCheckpoint
+    voided_sessions: tuple[str, ...] = ()
+    withdrawn_scores: int = 0
+
+
+@dataclass(frozen=True)
+class SettlementSessionRecord:
+    """Persisted state of one segmented bidding continuation settlement session."""
+
+    session_id: str
+    policy_version: int
+    window_start_ms: int
+    window_end_ms: int
+    late_grace_ms: int
+    expected_segments: int
+    arrived_segments: int
+    accepted_slots: int
+    duplicate_slots: int
+    rejected_slots: int
+    quorum_ratio: float
+    state: str
+    settled_revision: int
+    created_at_ms: int
+    updated_at_ms: int
+
+    @property
+    def horizon_ms(self) -> int:
+        return self.window_end_ms + max(0, self.late_grace_ms)
+
+
+@dataclass(frozen=True)
+class SettlementSegmentRecord:
+    """Persisted record of one admitted (or deduplicated) bid segment."""
+
+    session_id: str
+    segment_id: str
+    segment_digest: str
+    slot_count: int
+    accepted_count: int
+    duplicate_count: int
+    rejected_count: int
+    created_at_ms: int
+
+
+@dataclass(frozen=True)
+class SettlementScoreRecord:
+    """One emitted waybill score with its lifecycle status."""
+
+    session_id: str
+    slot_id: str
+    score: float
+    status: str
+    revision: int
+    created_at_ms: int
 
 
 @dataclass(frozen=True)

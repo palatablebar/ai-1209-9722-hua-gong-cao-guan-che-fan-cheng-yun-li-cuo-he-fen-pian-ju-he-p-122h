@@ -6,6 +6,7 @@ from tanker_backhaul.corridor_parity_bench.contracts import (
     FaultReplaySummary,
     ParityComparisonReport,
     ParityModeResult,
+    SegmentSettlementBenchReport,
 )
 from tanker_backhaul.corridor_parity_bench.service import CorridorParityBenchService
 
@@ -16,4 +17,5 @@ __all__ = [
     "FaultReplaySummary",
     "ParityComparisonReport",
     "ParityModeResult",
+    "SegmentSettlementBenchReport",
 ]

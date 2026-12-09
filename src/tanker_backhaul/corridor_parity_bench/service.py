@@ -16,10 +16,12 @@ from tanker_backhaul.corridor_parity_bench.contracts import (
     FaultReplaySummary,
     ParityComparisonReport,
     ParityModeResult,
+    SegmentSettlementBenchReport,
 )
 from tanker_backhaul.hazmat_bid_intake.contracts import TankerBidSlot, WindowWatermark
 from tanker_backhaul.hazmat_bid_intake.service import HazmatBidIntakeService
 from tanker_backhaul.match_grad_accum.service import MatchGradAccumulator
+from tanker_backhaul.segment_settlement.service import SegmentSettlementService
 from tanker_backhaul.tanker_ledger_wal.contracts import CompatibilityPolicy, VersionConflictError
 from tanker_backhaul.tanker_ledger_wal.service import TankerLedgerStore
 from tanker_backhaul.wash_mask_norm.service import WashMaskNormalizer
@@ -187,6 +189,82 @@ class CorridorParityBenchService:
         return BenchMetricsReport(
             items, batch_size, len(batch_times_ms), elapsed_ms, (items / elapsed_ms) * 1000.0,
             sorted_lat[min(len(sorted_lat) - 1, int(0.95 * len(sorted_lat)))], peak_bytes / 1024.0, total_active, total_masked,
+        )
+
+    def run_segment_settlement_bench(
+        self, items: int = 1500, segment_size: int = 50, max_allowed_ratio: float = 5.0,
+    ) -> SegmentSettlementBenchReport:
+        """Benchmark segmented continuation settlement against the linear baseline.
+
+        The same generated bids are processed twice: once via the legacy linear
+        micro-batch loop (baseline) and once via out-of-order segment submission
+        plus a single final continuation settlement. Time and tracemalloc peak
+        of the settlement path must stay within ``max_allowed_ratio`` of baseline.
+        """
+        if items <= 0 or segment_size <= 0:
+            raise ValueError("items and segment_size must be positive")
+        baseline = self.run_linear_bench(items=items, batch_size=segment_size)
+
+        ledger = TankerLedgerStore(":memory:")
+        started_trace = not tracemalloc.is_tracing()
+        if started_trace:
+            tracemalloc.start()
+        try:
+            svc = SegmentSettlementService(ledger)
+            policy = ledger.get_active_policy()
+            bids = self.generate_sample_bids(count=items, seed=1500, policy_version=policy.policy_version)
+            window_start = min(b.event_epoch_ms for b in bids)
+            window_end = max(b.event_epoch_ms for b in bids)
+            segments = [bids[i : i + segment_size] for i in range(0, items, segment_size)]
+            session_id = "bench-settlement"
+
+            tracemalloc.reset_peak()
+            t0 = time.perf_counter()
+            shuffled_order = list(range(len(segments)))
+            random.Random(202612).shuffle(shuffled_order)
+            for seg_idx in shuffled_order:
+                svc.submit_segment({
+                    "session_id": session_id,
+                    "segment_id": f"seg-{seg_idx:05d}",
+                    "expected_segments": len(segments),
+                    "window_start_ms": window_start,
+                    "window_end_ms": window_end,
+                    "policy_version": policy.policy_version,
+                    "slots": [s.to_dict() for s in segments[seg_idx]],
+                })
+            t1 = time.perf_counter()
+            decision = svc.settle(session_id, now_ms=window_end + 1)
+            t2 = time.perf_counter()
+            _, peak_bytes = tracemalloc.get_traced_memory()
+            session = ledger.get_settlement_session(session_id)
+            accepted = session.accepted_slots if session else 0
+        finally:
+            if started_trace:
+                tracemalloc.stop()
+            ledger.close()
+
+        submit_ms = (t1 - t0) * 1000.0
+        settle_ms = (t2 - t1) * 1000.0
+        total_ms = submit_ms + settle_ms
+        peak_kib = peak_bytes / 1024.0
+        time_ratio = total_ms / max(1e-6, baseline.elapsed_ms)
+        memory_ratio = peak_kib / max(1e-6, baseline.peak_traced_kib)
+        return SegmentSettlementBenchReport(
+            items=items,
+            segment_size=segment_size,
+            segments=len(segments),
+            submit_elapsed_ms=submit_ms,
+            settle_elapsed_ms=settle_ms,
+            total_elapsed_ms=total_ms,
+            peak_traced_kib=peak_kib,
+            baseline_elapsed_ms=baseline.elapsed_ms,
+            baseline_peak_traced_kib=baseline.peak_traced_kib,
+            time_ratio=time_ratio,
+            memory_ratio=memory_ratio,
+            max_allowed_ratio=max_allowed_ratio,
+            within_limits=(time_ratio <= max_allowed_ratio and memory_ratio <= max_allowed_ratio),
+            accepted_slots=accepted,
+            decision=decision.decision,
         )
 
     def _run_sliced_mode(

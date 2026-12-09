@@ -62,3 +62,24 @@ class BenchMetricsReport:
     peak_traced_kib: float
     active_slots: int
     masked_slots: int
+
+
+@dataclass(frozen=True)
+class SegmentSettlementBenchReport:
+    """Continuation settlement benchmark compared against the linear baseline."""
+
+    items: int
+    segment_size: int
+    segments: int
+    submit_elapsed_ms: float
+    settle_elapsed_ms: float
+    total_elapsed_ms: float
+    peak_traced_kib: float
+    baseline_elapsed_ms: float
+    baseline_peak_traced_kib: float
+    time_ratio: float
+    memory_ratio: float
+    max_allowed_ratio: float
+    within_limits: bool
+    accepted_slots: int
+    decision: str

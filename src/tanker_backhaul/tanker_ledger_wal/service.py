@@ -13,6 +13,7 @@ from typing import Any, Iterator
 from tanker_backhaul.tanker_ledger_wal.contracts import (
     BatchCommitRecord, CommitOutcome, CompatibilityPolicy, DEFAULT_COMPAT_PAIRS,
     IdempotencyConflictError, LedgerAuditEntry, PolicyCheckpoint, PolicyRollbackReceipt,
+    SettlementScoreRecord, SettlementSegmentRecord, SettlementSessionRecord,
     StalePolicyError, VersionConflictError,
 )
 
@@ -39,6 +40,10 @@ class TankerLedgerStore:
                 "CREATE TABLE IF NOT EXISTS batch_commits (batch_id TEXT PRIMARY KEY, policy_version INTEGER NOT NULL, revision INTEGER NOT NULL, checkpoint_id TEXT NOT NULL, payload_digest TEXT NOT NULL, status TEXT NOT NULL, slot_count INTEGER NOT NULL, valid_count INTEGER NOT NULL, masked_count INTEGER NOT NULL, corridor_summary_json TEXT NOT NULL, committed_at_ms INTEGER NOT NULL);"
                 "CREATE TABLE IF NOT EXISTS audit_log (seq INTEGER PRIMARY KEY AUTOINCREMENT, event_type TEXT NOT NULL, policy_version INTEGER NOT NULL, batch_id TEXT NOT NULL, revision INTEGER NOT NULL, detail_json TEXT NOT NULL, created_at_ms INTEGER NOT NULL);"
                 "CREATE TABLE IF NOT EXISTS ledger_meta (meta_key TEXT PRIMARY KEY, meta_value TEXT NOT NULL);"
+                "CREATE TABLE IF NOT EXISTS settlement_sessions (session_id TEXT PRIMARY KEY, policy_version INTEGER NOT NULL, window_start_ms INTEGER NOT NULL, window_end_ms INTEGER NOT NULL, late_grace_ms INTEGER NOT NULL, expected_segments INTEGER NOT NULL, arrived_segments INTEGER NOT NULL, accepted_slots INTEGER NOT NULL, duplicate_slots INTEGER NOT NULL, rejected_slots INTEGER NOT NULL, quorum_ratio REAL NOT NULL, state TEXT NOT NULL, settled_revision INTEGER NOT NULL, created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL);"
+                "CREATE TABLE IF NOT EXISTS settlement_segments (session_id TEXT NOT NULL, segment_id TEXT NOT NULL, segment_digest TEXT NOT NULL, slot_count INTEGER NOT NULL, accepted_count INTEGER NOT NULL, duplicate_count INTEGER NOT NULL, rejected_count INTEGER NOT NULL, created_at_ms INTEGER NOT NULL, PRIMARY KEY (session_id, segment_id));"
+                "CREATE TABLE IF NOT EXISTS settlement_slots (session_id TEXT NOT NULL, slot_id TEXT NOT NULL, corridor_id TEXT NOT NULL, event_epoch_ms INTEGER NOT NULL, segment_id TEXT NOT NULL, slot_json TEXT NOT NULL, created_at_ms INTEGER NOT NULL, PRIMARY KEY (session_id, slot_id));"
+                "CREATE TABLE IF NOT EXISTS settlement_scores (seq INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, slot_id TEXT NOT NULL, score REAL NOT NULL, status TEXT NOT NULL, revision INTEGER NOT NULL, created_at_ms INTEGER NOT NULL);"
             )
         self._seed_initial_state()
 
@@ -162,10 +167,21 @@ class TankerLedgerStore:
             self._conn.execute("UPDATE batch_commits SET status = 'FROZEN' WHERE policy_version > ?", (target_version,))
             frozen_ckpts = tuple(str(r["checkpoint_id"]) for r in self._conn.execute("SELECT checkpoint_id FROM checkpoints WHERE policy_version > ? AND status != 'FROZEN'", (target_version,)).fetchall())
             self._conn.execute("UPDATE checkpoints SET status = 'FROZEN' WHERE policy_version > ?", (target_version,))
+            voided_sessions = tuple(
+                str(r["session_id"]) for r in self._conn.execute(
+                    "SELECT session_id FROM settlement_sessions WHERE policy_version > ? AND state = 'OPEN'", (target_version,)
+                ).fetchall()
+            )
+            self._conn.execute("UPDATE settlement_sessions SET state = 'VOIDED', updated_at_ms = ? WHERE policy_version > ? AND state = 'OPEN'", (now_ms, target_version))
+            withdraw_cur = self._conn.execute(
+                "UPDATE settlement_scores SET status = 'WITHDRAWN' WHERE status IN ('PROVISIONAL', 'FINAL') AND session_id IN (SELECT session_id FROM settlement_sessions WHERE policy_version > ?)",
+                (target_version,),
+            )
+            withdrawn_scores = int(withdraw_cur.rowcount) if withdraw_cur.rowcount is not None else 0
             self._conn.execute("UPDATE ledger_meta SET meta_value = ? WHERE meta_key = 'active_policy_version'", (str(target_version),))
             restored = self.get_latest_active_checkpoint(max_policy_version=target_version)
-            self._record_audit("POLICY_ROLLBACK", target_version, "", self.get_current_revision(), {"reason": reason, "rolled_back_versions": list(rolled_back), "frozen_batches": list(frozen_batches), "restored_checkpoint": restored.checkpoint_id}, now_ms)
-            return PolicyRollbackReceipt(target_version, rolled_back, frozen_batches, frozen_ckpts, restored)
+            self._record_audit("POLICY_ROLLBACK", target_version, "", self.get_current_revision(), {"reason": reason, "rolled_back_versions": list(rolled_back), "frozen_batches": list(frozen_batches), "restored_checkpoint": restored.checkpoint_id, "voided_sessions": list(voided_sessions), "withdrawn_scores": withdrawn_scores}, now_ms)
+            return PolicyRollbackReceipt(target_version, rolled_back, frozen_batches, frozen_ckpts, restored, voided_sessions, withdrawn_scores)
 
     def retract_late_batch(self, batch_id: str, reason: str = "late_retraction") -> PolicyRollbackReceipt:
         now_ms = int(time.time() * 1000)
@@ -182,6 +198,161 @@ class TankerLedgerStore:
             restored = self.get_latest_active_checkpoint()
             self._record_audit("BATCH_RETRACTED", policy_ver, batch_id, self.get_current_revision(), {"reason": reason, "retracted_revision": target_rev, "frozen_batches": list(frozen_batches), "restored_checkpoint": restored.checkpoint_id}, now_ms)
             return PolicyRollbackReceipt(policy_ver, (), frozen_batches, frozen_ckpts, restored)
+
+    def get_checkpoint_at_revision(self, revision: int) -> PolicyCheckpoint | None:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM checkpoints WHERE revision = ? ORDER BY created_at_ms DESC LIMIT 1", (int(revision),)).fetchone()
+            return self._row_to_checkpoint(row) if row else None
+
+    def open_settlement_session(
+        self, session_id: str, policy_version: int, window_start_ms: int, window_end_ms: int,
+        late_grace_ms: int, expected_segments: int, quorum_ratio: float, now_ms: int,
+    ) -> tuple[SettlementSessionRecord, bool]:
+        """Get-or-create a settlement session; conflicting reopen raises IdempotencyConflictError."""
+        with self._tx():
+            existing = self._conn.execute("SELECT * FROM settlement_sessions WHERE session_id = ?", (session_id,)).fetchone()
+            if existing:
+                record = self._row_to_session(existing)
+                mismatched = []
+                if record.policy_version != int(policy_version):
+                    mismatched.append("policy_version")
+                if record.window_start_ms != int(window_start_ms):
+                    mismatched.append("window_start_ms")
+                if record.window_end_ms != int(window_end_ms):
+                    mismatched.append("window_end_ms")
+                if record.expected_segments != int(expected_segments):
+                    mismatched.append("expected_segments")
+                if mismatched:
+                    raise IdempotencyConflictError(
+                        f"Settlement session '{session_id}' already exists with different {', '.join(mismatched)}"
+                    )
+                return record, False
+            self._conn.execute(
+                "INSERT INTO settlement_sessions VALUES (?, ?, ?, ?, ?, ?, 0, 0, 0, 0, ?, 'OPEN', 0, ?, ?)",
+                (session_id, int(policy_version), int(window_start_ms), int(window_end_ms), max(0, int(late_grace_ms)),
+                 int(expected_segments), float(quorum_ratio), int(now_ms), int(now_ms)),
+            )
+            self._record_audit("SESSION_OPENED", int(policy_version), session_id, self.get_current_revision(), {"expected_segments": int(expected_segments), "window_start_ms": int(window_start_ms), "window_end_ms": int(window_end_ms)}, int(now_ms))
+            row = self._conn.execute("SELECT * FROM settlement_sessions WHERE session_id = ?", (session_id,)).fetchone()
+            return self._row_to_session(row), True
+
+    def get_settlement_session(self, session_id: str) -> SettlementSessionRecord | None:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM settlement_sessions WHERE session_id = ?", (session_id,)).fetchone()
+            return self._row_to_session(row) if row else None
+
+    def list_settlement_sessions(self, limit: int = 100) -> list[SettlementSessionRecord]:
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM settlement_sessions ORDER BY created_at_ms DESC, session_id ASC LIMIT ?", (max(1, int(limit)),)).fetchall()
+            return [self._row_to_session(r) for r in rows]
+
+    def get_settlement_segment(self, session_id: str, segment_id: str) -> SettlementSegmentRecord | None:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM settlement_segments WHERE session_id = ? AND segment_id = ?", (session_id, segment_id)).fetchone()
+            return self._row_to_segment(row) if row else None
+
+    def list_settlement_segments(self, session_id: str) -> list[SettlementSegmentRecord]:
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM settlement_segments WHERE session_id = ? ORDER BY created_at_ms ASC, segment_id ASC", (session_id,)).fetchall()
+            return [self._row_to_segment(r) for r in rows]
+
+    def list_settlement_slot_ids(self, session_id: str) -> set[str]:
+        with self._lock:
+            rows = self._conn.execute("SELECT slot_id FROM settlement_slots WHERE session_id = ?", (session_id,)).fetchall()
+            return {str(r["slot_id"]) for r in rows}
+
+    def list_settlement_slots(self, session_id: str) -> list[dict[str, Any]]:
+        """Return admitted slot payloads in deterministic canonical order."""
+        return list(self.iter_settlement_slots(session_id))
+
+    def iter_settlement_slots(self, session_id: str) -> Iterator[dict[str, Any]]:
+        """Stream admitted slot payloads one row at a time in canonical order."""
+        with self._lock:
+            cursor = self._conn.execute("SELECT slot_json FROM settlement_slots WHERE session_id = ? ORDER BY corridor_id ASC, slot_id ASC, event_epoch_ms ASC", (session_id,))
+            for row in cursor:
+                yield json.loads(row["slot_json"])
+
+    def record_settlement_segment(
+        self, session_id: str, segment_id: str, segment_digest: str, accepted_slots: list[dict[str, Any]],
+        slot_count: int, duplicate_count: int, rejected_count: int, now_ms: int,
+    ) -> SettlementSegmentRecord:
+        """Atomically persist one segment, its deduplicated slots, and session counters."""
+        with self._tx():
+            existing = self._conn.execute("SELECT * FROM settlement_segments WHERE session_id = ? AND segment_id = ?", (session_id, segment_id)).fetchone()
+            if existing:
+                record = self._row_to_segment(existing)
+                if record.segment_digest != segment_digest:
+                    raise IdempotencyConflictError(
+                        f"Segment '{segment_id}' of session '{session_id}' already recorded with a different payload digest"
+                    )
+                return record
+            self._conn.execute(
+                "INSERT INTO settlement_segments VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (session_id, segment_id, segment_digest, int(slot_count), len(accepted_slots), int(duplicate_count), int(rejected_count), int(now_ms)),
+            )
+            for slot in accepted_slots:
+                self._conn.execute(
+                    "INSERT INTO settlement_slots VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (session_id, str(slot["slot_id"]), str(slot["corridor_id"]), int(slot["event_epoch_ms"]), segment_id, json.dumps(slot, sort_keys=True), int(now_ms)),
+                )
+            self._conn.execute(
+                "UPDATE settlement_sessions SET arrived_segments = arrived_segments + 1, accepted_slots = accepted_slots + ?, duplicate_slots = duplicate_slots + ?, rejected_slots = rejected_slots + ?, updated_at_ms = ? WHERE session_id = ?",
+                (len(accepted_slots), int(duplicate_count), int(rejected_count), int(now_ms), session_id),
+            )
+            session = self._conn.execute("SELECT * FROM settlement_sessions WHERE session_id = ?", (session_id,)).fetchone()
+            self._record_audit("SEGMENT_ACCEPTED", int(session["policy_version"]), session_id, self.get_current_revision(), {"segment_id": segment_id, "accepted_count": len(accepted_slots), "duplicate_count": int(duplicate_count), "rejected_count": int(rejected_count), "arrived_segments": int(session["arrived_segments"])}, int(now_ms))
+            row = self._conn.execute("SELECT * FROM settlement_segments WHERE session_id = ? AND segment_id = ?", (session_id, segment_id)).fetchone()
+            return self._row_to_segment(row)
+
+    def finalize_settlement_session(self, session_id: str, settled_revision: int, now_ms: int) -> SettlementSessionRecord:
+        """Transition an OPEN session to SETTLED_FINAL; idempotent on repeated finalization."""
+        with self._tx():
+            self._conn.execute(
+                "UPDATE settlement_sessions SET state = 'SETTLED_FINAL', settled_revision = ?, updated_at_ms = ? WHERE session_id = ? AND state = 'OPEN'",
+                (int(settled_revision), int(now_ms), session_id),
+            )
+            row = self._conn.execute("SELECT * FROM settlement_sessions WHERE session_id = ?", (session_id,)).fetchone()
+            if not row:
+                raise StalePolicyError(f"Settlement session '{session_id}' not found")
+            record = self._row_to_session(row)
+            if record.state != "SETTLED_FINAL":
+                raise StalePolicyError(f"Settlement session '{session_id}' is {record.state}, cannot finalize")
+            self._record_audit("SESSION_SETTLED_FINAL", record.policy_version, session_id, int(settled_revision), {"accepted_slots": record.accepted_slots}, int(now_ms))
+            return record
+
+    def emit_settlement_scores(
+        self, session_id: str, scores: list[tuple[str, float]], status: str, revision: int, now_ms: int,
+    ) -> int:
+        """Insert emitted scores, superseding any live provisional scores of the session."""
+        with self._tx():
+            if status in ("PROVISIONAL", "FINAL"):
+                self._conn.execute("UPDATE settlement_scores SET status = 'SUPERSEDED' WHERE session_id = ? AND status = 'PROVISIONAL'", (session_id,))
+            for slot_id, score in scores:
+                self._conn.execute(
+                    "INSERT INTO settlement_scores (session_id, slot_id, score, status, revision, created_at_ms) VALUES (?, ?, ?, ?, ?, ?)",
+                    (session_id, str(slot_id), float(score), status, int(revision), int(now_ms)),
+                )
+            session = self._conn.execute("SELECT policy_version FROM settlement_sessions WHERE session_id = ?", (session_id,)).fetchone()
+            self._record_audit("SCORES_EMITTED", int(session["policy_version"]) if session else 0, session_id, int(revision), {"status": status, "emitted": len(scores)}, int(now_ms))
+            return len(scores)
+
+    def list_settlement_scores(self, session_id: str, statuses: tuple[str, ...] | None = None) -> list[SettlementScoreRecord]:
+        with self._lock:
+            if statuses:
+                marks = ",".join("?" for _ in statuses)
+                rows = self._conn.execute(f"SELECT * FROM settlement_scores WHERE session_id = ? AND status IN ({marks}) ORDER BY slot_id ASC, seq ASC", (session_id, *statuses)).fetchall()
+            else:
+                rows = self._conn.execute("SELECT * FROM settlement_scores WHERE session_id = ? ORDER BY slot_id ASC, seq ASC", (session_id,)).fetchall()
+            return [SettlementScoreRecord(str(r["session_id"]), str(r["slot_id"]), float(r["score"]), str(r["status"]), int(r["revision"]), int(r["created_at_ms"])) for r in rows]
+
+    def count_settlement_scores(self, session_id: str) -> dict[str, int]:
+        with self._lock:
+            rows = self._conn.execute("SELECT status, COUNT(*) AS cnt FROM settlement_scores WHERE session_id = ? GROUP BY status", (session_id,)).fetchall()
+            return {str(r["status"]): int(r["cnt"]) for r in rows}
+
+    def record_settlement_audit(self, event_type: str, session_id: str, policy_version: int, detail: dict[str, Any]) -> None:
+        with self._tx():
+            self._record_audit(event_type, int(policy_version), session_id, self.get_current_revision(), detail, int(time.time() * 1000))
 
     def list_batch_commits(self) -> list[BatchCommitRecord]:
         with self._lock:
@@ -211,3 +382,19 @@ class TankerLedgerStore:
     def _row_to_checkpoint(row: sqlite3.Row) -> PolicyCheckpoint:
         w = [float(x) for x in json.loads(row["weights_json"])]
         return PolicyCheckpoint(str(row["checkpoint_id"]), int(row["policy_version"]), int(row["revision"]), (w[0], w[1], w[2], w[3]), float(row["bias"]), int(row["step_count"]), str(row["cumulative_loss"]), int(row["active_slots_total"]), str(row["status"]), str(row["payload_digest"]), int(row["created_at_ms"]))
+
+    @staticmethod
+    def _row_to_session(row: sqlite3.Row) -> SettlementSessionRecord:
+        return SettlementSessionRecord(
+            str(row["session_id"]), int(row["policy_version"]), int(row["window_start_ms"]), int(row["window_end_ms"]),
+            int(row["late_grace_ms"]), int(row["expected_segments"]), int(row["arrived_segments"]), int(row["accepted_slots"]),
+            int(row["duplicate_slots"]), int(row["rejected_slots"]), float(row["quorum_ratio"]), str(row["state"]),
+            int(row["settled_revision"]), int(row["created_at_ms"]), int(row["updated_at_ms"]),
+        )
+
+    @staticmethod
+    def _row_to_segment(row: sqlite3.Row) -> SettlementSegmentRecord:
+        return SettlementSegmentRecord(
+            str(row["session_id"]), str(row["segment_id"]), str(row["segment_digest"]), int(row["slot_count"]),
+            int(row["accepted_count"]), int(row["duplicate_count"]), int(row["rejected_count"]), int(row["created_at_ms"]),
+        )
